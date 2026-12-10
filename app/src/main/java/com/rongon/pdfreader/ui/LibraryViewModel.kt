@@ -1,17 +1,19 @@
 package com.rongon.pdfreader.ui
 
 import android.app.Application
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rongon.pdfreader.data.LibraryStore
+import com.rongon.pdfreader.data.PdfCache
 import com.rongon.pdfreader.data.PdfFile
 import com.rongon.pdfreader.data.PdfFolder
 import com.rongon.pdfreader.data.PdfScanner
-import com.rongon.pdfreader.data.Sources
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Calendar
@@ -58,17 +60,59 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var query by mutableStateOf("")
 
-    fun refresh() {
-        if (loading) return
-        loading = true
-        viewModelScope.launch {
-            val list = withContext(Dispatchers.IO) {
-                runCatching { PdfScanner.scan(getApplication()) }.getOrDefault(emptyList())
-            }
-            pdfs = list
-            loading = false
+    private var scanJob: Job? = null
+    private var lastScan = 0L
+
+    // Show the saved list immediately, then check the phone for changes in the background.
+    private val cacheJob: Job = viewModelScope.launch {
+        val cached = withContext(Dispatchers.IO) { PdfCache.load(getApplication()) }
+        if (cached.isNotEmpty() && pdfs.isEmpty()) {
+            pdfs = cached
             scannedOnce = true
         }
+    }
+
+    /**
+     * Rescans storage. Silent mode never shows a spinner when a list is already on screen.
+     * Step 1: MediaStore index (fast). Step 2: full storage walk (slower) to catch missed files.
+     */
+    fun refresh(userRequested: Boolean = false) {
+        if (scanJob?.isActive == true) {
+            if (userRequested) loading = true
+            return
+        }
+        if (userRequested) loading = true
+        scanJob = viewModelScope.launch {
+            cacheJob.join()
+            if (pdfs.isEmpty()) loading = true
+            val app = getApplication<Application>()
+            val quick = withContext(Dispatchers.IO) { runCatching { PdfScanner.quickScan(app) }.getOrDefault(emptyList()) }
+            if (quick.isNotEmpty()) {
+                // Merge with what is shown so nothing "jumps away" before the full scan finishes
+                val merged = LinkedHashMap<String, PdfFile>()
+                pdfs.forEach { merged[it.path] = it }
+                quick.forEach { merged[it.path] = it }
+                updateList(merged.values.toList())
+                scannedOnce = true
+                if (!userRequested) loading = false
+            }
+            val full = withContext(Dispatchers.IO) { runCatching { PdfScanner.deepScan(app, quick) }.getOrDefault(quick) }
+            updateList(full)
+            scannedOnce = true
+            loading = false
+            lastScan = System.currentTimeMillis()
+            withContext(Dispatchers.IO) { PdfCache.save(app, full) }
+        }
+    }
+
+    /** Called when the app comes back to the screen: rescan quietly if the last scan is old. */
+    fun refreshIfStale() {
+        if (System.currentTimeMillis() - lastScan > 60_000L) refresh(userRequested = false)
+    }
+
+    private fun updateList(list: List<PdfFile>) {
+        // Avoid redrawing the whole list when nothing changed
+        if (list.size != pdfs.size || list.toSet() != pdfs.toSet()) pdfs = list
     }
 
     // ---------- sorting, searching, auto-arranging ----------
@@ -89,11 +133,22 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     fun filtered(list: List<PdfFile>): List<PdfFile> = sorted(list.filter { matches(it) })
 
-    fun grouped(): List<Pair<String, List<PdfFile>>> {
-        val items = filtered(pdfs)
+    // ---------- pre-computed lists (only recalculated when their inputs change) ----------
+
+    private val folderById by derivedStateOf { folders.associateBy { it.id } }
+    private val searchedSorted by derivedStateOf { filtered(pdfs) }
+
+    val groupedList: List<Pair<String, List<PdfFile>>> by derivedStateOf { grouped() }
+    val favoriteList: List<PdfFile> by derivedStateOf { filtered(pdfs.filter { it.path in favorites }) }
+    val recentList: List<PdfFile> by derivedStateOf { recentPdfs() }
+    val autoFolderList: List<Pair<String, Int>> by derivedStateOf { autoFolders() }
+    private val folderCounts by derivedStateOf { pdfs.groupingBy { assignments[it.path] ?: "" }.eachCount() }
+
+    private fun grouped(): List<Pair<String, List<PdfFile>>> {
+        val items = searchedSorted
         return when (group) {
             GroupMode.NONE -> listOf("" to items)
-            GroupMode.SOURCE -> items.groupBy { Sources.of(it.path) }.toList()
+            GroupMode.SOURCE -> items.groupBy { it.source }.toList()
                 .sortedByDescending { it.second.size }
             GroupMode.FOLDER -> items.groupBy { folderOf(it.path)?.name ?: NO_FOLDER }.toList()
                 .sortedBy { if (it.first == NO_FOLDER) "￿" else it.first.lowercase() }
@@ -142,8 +197,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- folders ----------
 
-    fun folderOf(path: String): PdfFolder? =
-        assignments[path]?.let { id -> folders.firstOrNull { it.id == id } }
+    fun folderOf(path: String): PdfFolder? = assignments[path]?.let { folderById[it] }
 
     fun createFolder(name: String, color: Long): String {
         val f = PdfFolder(UUID.randomUUID().toString(), name.trim(), color, System.currentTimeMillis())
@@ -174,16 +228,16 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         store.saveAssignments(assignments)
     }
 
-    fun folderCount(id: String): Int = pdfs.count { assignments[it.path] == id }
+    fun folderCount(id: String): Int = folderCounts[id] ?: 0
 
     fun pdfsInFolder(id: String): List<PdfFile> = filtered(pdfs.filter { assignments[it.path] == id })
 
-    fun autoFolders(): List<Pair<String, Int>> =
-        pdfs.groupBy { Sources.of(it.path) }
+    private fun autoFolders(): List<Pair<String, Int>> =
+        pdfs.groupBy { it.source }
             .map { it.key to it.value.size }
             .sortedByDescending { it.second }
 
-    fun pdfsInSource(name: String): List<PdfFile> = filtered(pdfs.filter { Sources.of(it.path) == name })
+    fun pdfsInSource(name: String): List<PdfFile> = filtered(pdfs.filter { it.source == name })
 
     // ---------- favourites & recent ----------
 
@@ -207,7 +261,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         store.saveRecent(recent)
     }
 
-    fun recentPdfs(): List<PdfFile> {
+    private fun recentPdfs(): List<PdfFile> {
         val byPath = pdfs.associateBy { it.path }
         return recent.entries.sortedByDescending { it.value }
             .mapNotNull { byPath[it.key] }

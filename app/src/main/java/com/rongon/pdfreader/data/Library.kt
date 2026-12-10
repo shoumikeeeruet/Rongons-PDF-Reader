@@ -13,7 +13,10 @@ data class PdfFile(
     val name: String,
     val size: Long,
     val modified: Long,
-)
+) {
+    /** Friendly source name (WhatsApp, Downloads...). Computed once, not on every redraw. */
+    val source: String = Sources.of(path)
+}
 
 /** A folder created by the user inside the app (virtual: files are not moved on disk). */
 data class PdfFolder(
@@ -23,12 +26,40 @@ data class PdfFolder(
     val created: Long,
 )
 
-/** Finds every PDF on the phone using MediaStore plus a full storage walk. */
+/**
+ * Finds every PDF on the phone.
+ * quickScan() uses the MediaStore index (very fast, well under a second).
+ * deepScan() walks the whole storage to catch files the index missed (slower, runs in background).
+ */
 object PdfScanner {
 
-    fun scan(context: Context): List<PdfFile> {
+    fun quickScan(context: Context): List<PdfFile> {
+        val out = LinkedHashMap<String, PdfFile>()
+        try {
+            val uri = MediaStore.Files.getContentUri("external")
+            val dataCol = MediaStore.Files.FileColumns.DATA
+            val sizeCol = MediaStore.Files.FileColumns.SIZE
+            val dateCol = MediaStore.Files.FileColumns.DATE_MODIFIED
+            val selection = "${MediaStore.Files.FileColumns.MIME_TYPE} = ? OR $dataCol LIKE ?"
+            val args = arrayOf("application/pdf", "%.pdf")
+            context.contentResolver.query(uri, arrayOf(dataCol, sizeCol, dateCol), selection, args, null)?.use { c ->
+                val iData = c.getColumnIndexOrThrow(dataCol)
+                val iSize = c.getColumnIndexOrThrow(sizeCol)
+                val iDate = c.getColumnIndexOrThrow(dateCol)
+                while (c.moveToNext()) {
+                    val path = c.getString(iData) ?: continue
+                    if (out.containsKey(path)) continue
+                    val name = path.substringAfterLast('/')
+                    out[path] = PdfFile(path, name, c.getLong(iSize), c.getLong(iDate) * 1000L)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out.values.toList()
+    }
+
+    fun deepScan(context: Context, known: Collection<PdfFile>): List<PdfFile> {
         val found = LinkedHashMap<String, PdfFile>()
-        queryMediaStore(context, found)
         try {
             walk(Environment.getExternalStorageDirectory(), found, 0)
         } catch (_: Exception) {
@@ -36,33 +67,13 @@ object PdfScanner {
         // Removable storage such as SD cards
         try {
             context.getExternalFilesDirs(null).drop(1).filterNotNull().forEach { appDir ->
-                val root = appDir.path.substringBefore("/Android/")
-                walk(File(root), found, 0)
+                walk(File(appDir.path.substringBefore("/Android/")), found, 0)
             }
         } catch (_: Exception) {
         }
+        // Keep index entries that still exist but were not reached by the walk
+        known.forEach { if (!found.containsKey(it.path) && File(it.path).isFile) found[it.path] = it }
         return found.values.toList()
-    }
-
-    private fun queryMediaStore(context: Context, out: MutableMap<String, PdfFile>) {
-        try {
-            val uri = MediaStore.Files.getContentUri("external")
-            val dataCol = MediaStore.Files.FileColumns.DATA
-            val selection = "${MediaStore.Files.FileColumns.MIME_TYPE} = ? OR $dataCol LIKE ?"
-            val args = arrayOf("application/pdf", "%.pdf")
-            context.contentResolver.query(uri, arrayOf(dataCol), selection, args, null)?.use { cursor ->
-                val idx = cursor.getColumnIndexOrThrow(dataCol)
-                while (cursor.moveToNext()) {
-                    val path = cursor.getString(idx) ?: continue
-                    if (out.containsKey(path)) continue
-                    val file = File(path)
-                    if (file.isFile && file.canRead()) {
-                        out[path] = PdfFile(path, file.name, file.length(), file.lastModified())
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        }
     }
 
     private fun walk(dir: File, out: MutableMap<String, PdfFile>, depth: Int) {
@@ -71,14 +82,40 @@ object PdfScanner {
         for (f in children) {
             val name = f.name
             if (name.startsWith(".") || name == "LOST.DIR") continue
-            if (f.isDirectory) {
+            if (name.endsWith(".pdf", ignoreCase = true)) {
+                if (f.isFile) out[f.absolutePath] = PdfFile(f.absolutePath, name, f.length(), f.lastModified())
+            } else if (f.isDirectory) {
                 walk(f, out, depth + 1)
-            } else if (name.endsWith(".pdf", ignoreCase = true)) {
-                val path = f.absolutePath
-                if (!out.containsKey(path)) {
-                    out[path] = PdfFile(path, name, f.length(), f.lastModified())
-                }
             }
+        }
+    }
+}
+
+/** Saves the last scan result so the list appears instantly next time the app opens. */
+object PdfCache {
+    private fun file(context: Context) = File(context.filesDir, "pdf_cache.json")
+
+    fun load(context: Context): List<PdfFile> = try {
+        val f = file(context)
+        if (!f.exists()) emptyList() else {
+            val arr = JSONArray(f.readText())
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONArray(i)
+                PdfFile(o.getString(0), o.getString(1), o.getLong(2), o.getLong(3))
+            }
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    fun save(context: Context, list: List<PdfFile>) {
+        try {
+            val arr = JSONArray()
+            list.forEach { arr.put(JSONArray().put(it.path).put(it.name).put(it.size).put(it.modified)) }
+            val tmp = File(context.filesDir, "pdf_cache.tmp")
+            tmp.writeText(arr.toString())
+            tmp.renameTo(file(context))
+        } catch (_: Exception) {
         }
     }
 }

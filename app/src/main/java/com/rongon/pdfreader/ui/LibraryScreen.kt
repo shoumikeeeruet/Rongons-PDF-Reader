@@ -97,9 +97,9 @@ fun LibraryScreen(
         vm.query = ""
     }
 
-    val groups = vm.grouped()
-    val favorites = vm.favoritePdfs()
-    val recent = vm.recentPdfs()
+    val groups = vm.groupedList
+    val favorites = vm.favoriteList
+    val recent = vm.recentList
     val visiblePaths = when (tab) {
         0 -> groups.flatMap { g -> g.second.map { it.path } }
         2 -> favorites.map { it.path }
@@ -138,7 +138,7 @@ fun LibraryScreen(
                                 IconButton(onClick = { menuOpen = true }) { Icon(Icons.Outlined.Tune, contentDescription = "Sort and arrange") }
                                 ArrangeMenu(vm, menuOpen) { menuOpen = false }
                             }
-                            IconButton(onClick = { vm.refresh() }) { Icon(Icons.Filled.Refresh, contentDescription = "Scan again") }
+                            IconButton(onClick = { vm.refresh(userRequested = true) }) { Icon(Icons.Filled.Refresh, contentDescription = "Scan again") }
                         },
                     )
                 }
@@ -169,7 +169,7 @@ fun LibraryScreen(
                 .fillMaxSize()
         ) {
             when (tab) {
-                0 -> PullToRefreshBox(isRefreshing = vm.loading, onRefresh = { vm.refresh() }) {
+                0 -> PullToRefreshBox(isRefreshing = vm.loading, onRefresh = { vm.refresh(userRequested = true) }) {
                     when {
                         !vm.scannedOnce -> ScanningState()
                         groups.all { it.second.isEmpty() } -> if (vm.query.isNotBlank()) {
@@ -280,9 +280,9 @@ fun GroupedPdfList(
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
         groups.forEach { (title, items) ->
             if (title.isNotEmpty()) {
-                stickyHeader(key = "header|$title") { GroupHeader(title, items.size) }
+                stickyHeader(key = "header|$title", contentType = "header") { GroupHeader(title, items.size) }
             }
-            items(items, key = { "$title|${it.path}" }) { pdf -> PdfRow(pdf, vm, actions, onOpen) }
+            items(items, key = { "$title|${it.path}" }, contentType = { "pdf" }) { pdf -> PdfRow(pdf, vm, actions, onOpen) }
         }
     }
 }
@@ -301,14 +301,14 @@ fun SimplePdfList(
         EmptyState(emptyIcon, emptyTitle, emptyText)
     } else {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
-            items(list, key = { it.path }) { pdf -> PdfRow(pdf, vm, actions, onOpen) }
+            items(list, key = { it.path }, contentType = { "pdf" }) { pdf -> PdfRow(pdf, vm, actions, onOpen) }
         }
     }
 }
 
 @Composable
 fun FoldersGrid(vm: LibraryViewModel, onOpenFolder: (String) -> Unit, onLongPress: (PdfFolder) -> Unit) {
-    val auto = vm.autoFolders()
+    val auto = vm.autoFolderList
     LazyVerticalGrid(
         columns = GridCells.Adaptive(160.dp),
         contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 104.dp),
@@ -506,7 +506,7 @@ fun FolderScreen(
                     .fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 32.dp),
             ) {
-                items(list, key = { it.path }) { pdf -> PdfRow(pdf, vm, actions, onOpen) }
+                items(list, key = { it.path }, contentType = { "pdf" }) { pdf -> PdfRow(pdf, vm, actions, onOpen) }
             }
         }
     }

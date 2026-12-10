@@ -95,8 +95,14 @@ fun formatSize(bytes: Long): String = when {
     else -> "$bytes B"
 }
 
-fun formatDate(time: Long): String =
-    SimpleDateFormat("d MMM yyyy", Locale.getDefault()).format(Date(time))
+private val dateFormat = SimpleDateFormat("d MMM yyyy", Locale.getDefault())
+private val dateCache = HashMap<Long, String>()
+
+/** Cached so scrolling a long list does not re-create date text for every row. */
+fun formatDate(time: Long): String {
+    val day = time / 86_400_000L
+    return dateCache.getOrPut(day) { dateFormat.format(Date(time)) }
+}
 
 fun formatDateTime(time: Long): String =
     SimpleDateFormat("d MMM yyyy, h:mm a", Locale.getDefault()).format(Date(time))
@@ -199,9 +205,10 @@ fun PdfRow(pdf: PdfFile, vm: LibraryViewModel, actions: PdfActions, onOpen: (Pdf
             Text(pdf.name, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
         },
         supportingContent = {
+            val info = remember(pdf.size, pdf.modified) { formatSize(pdf.size) + "  •  " + formatDate(pdf.modified) }
             Column {
                 Text(
-                    formatSize(pdf.size) + "  •  " + formatDate(pdf.modified),
+                    info,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -381,7 +388,7 @@ fun PdfActionLayer(
                 Column(Modifier.weight(1f)) {
                     Text(pdf.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(
-                        formatSize(pdf.size) + "  •  " + (folder?.name ?: Sources.of(pdf.path)),
+                        formatSize(pdf.size) + "  •  " + (folder?.name ?: pdf.source),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -582,7 +589,7 @@ fun DetailsDialog(pdf: PdfFile, folderName: String?, onDismiss: () -> Unit) {
                 DetailLine("Location", pdf.path)
                 DetailLine("Size", formatSize(pdf.size))
                 DetailLine("Modified", formatDateTime(pdf.modified))
-                DetailLine("Source", Sources.of(pdf.path))
+                DetailLine("Source", pdf.source)
                 DetailLine("Folder", folderName ?: "None")
             }
         },

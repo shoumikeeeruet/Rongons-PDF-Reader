@@ -99,12 +99,12 @@ fun AppRoot(externalUri: Uri?) {
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         granted = hasStorageAccess(context)
-        if (granted && !vm.scannedOnce) vm.refresh()
+        if (granted) vm.refreshIfStale()
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         granted = ok
-        if (ok) vm.refresh()
+        if (ok) vm.refresh(userRequested = true)
     }
 
     val requestAccess: () -> Unit = {
