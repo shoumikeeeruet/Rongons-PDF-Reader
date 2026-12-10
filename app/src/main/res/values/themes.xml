@@ -1,0 +1,7 @@
+<resources>
+    <color name="ic_launcher_background">#C62828</color>
+
+    <style name="Theme.RongonPdf" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
+</resources>
