@@ -2,7 +2,20 @@
 
 package com.rongon.pdfreader.ui
 
+import android.Manifest
 import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import android.os.Build
+import android.print.PrintJob
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.pdf.PdfRenderer
@@ -73,6 +86,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
 data class PrintTarget(val uri: Uri, val title: String, val currentPage: Int? = null)
@@ -105,6 +120,73 @@ fun makeDuplexPlan(pages: List<Int>, reverseFront: Boolean, reverseBack: Boolean
         front = if (reverseFront) front.reversed() else front,
         back = if (reverseBack) back.reversed() else back,
     )
+}
+
+enum class PrintMode { ONE_SIDED, MANUAL_DUPLEX, RONGON_ODD, RONGON_EVEN, RONGON_DUPLEX }
+
+/*
+ * Rongon's Style — made for a printer that prints the LAST page it receives FIRST.
+ * So the order sent to the printer is the opposite of the order the pages come out.
+ */
+
+/** Odd pages; page 1 comes out first (sent as ...5, 3, 1). */
+fun rongonOdd(pages: List<Int>): List<Int> = pages.filter { it % 2 == 0 }.reversed()
+
+/** Even pages; page 2 comes out first (sent as ...6, 4, 2). */
+fun rongonEven(pages: List<Int>): List<Int> = pages.filter { it % 2 == 1 }.reversed()
+
+data class RongonDuplex(val even: List<Int>, val odd: List<Int>)
+
+/**
+ * Step 1 = even pages, last even page comes out first (sent as 2, 4, 6).
+ *          If the page count is odd, a blank comes out first (sent as 2, 4, blank).
+ * Step 2 = odd pages, last odd page comes out first (sent as 1, 3, 5).
+ */
+fun rongonDuplex(pages: List<Int>): RongonDuplex {
+    val odd = pages.filterIndexed { i, _ -> i % 2 == 0 }
+    var even = pages.filterIndexed { i, _ -> i % 2 == 1 }
+    if (pages.size % 2 == 1) even = even + BLANK_PAGE
+    return RongonDuplex(even = even, odd = odd)
+}
+
+private const val PRINT_CHANNEL = "print_steps"
+
+/** Rings a bell and shows a notification (when allowed). */
+fun ringBellAndNotify(context: Context, title: String, text: String) {
+    val app = context.applicationContext
+    val sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+    try {
+        RingtoneManager.getRingtone(app, sound)?.play()
+    } catch (_: Exception) {
+    }
+    try {
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(PRINT_CHANNEL) == null) {
+            val ch = NotificationChannel(PRINT_CHANNEL, "Printing steps", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Tells you when it is time to put the paper back"
+                setSound(null, null) // the bell is played by the app itself
+                enableVibration(true)
+            }
+            nm.createNotificationChannel(ch)
+        }
+        val allowed = Build.VERSION.SDK_INT < 33 ||
+            ContextCompat.checkSelfPermission(app, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (!allowed || !nm.areNotificationsEnabled()) return
+        val open = app.packageManager.getLaunchIntentForPackage(app.packageName)
+        val pi = PendingIntent.getActivity(app, 7, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val n = NotificationCompat.Builder(app, PRINT_CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_popup_reminder)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        nm.notify(4711, n)
+    } catch (_: Exception) {
+    }
 }
 
 /** Parses "1-5, 8, 11-" into 0-based page indexes. Returns null if the text is not valid. */
@@ -144,9 +226,18 @@ private fun launchPrint(
     options: PrintOptions,
     paper: PaperSize,
     suffix: String,
-): Boolean {
-    val activity = context.findActivity() ?: return false
-    val pm = activity.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return false
+): Boolean = launchPrintJob(context, target, pages, options, paper, suffix) != null
+
+private fun launchPrintJob(
+    context: Context,
+    target: PrintTarget,
+    pages: List<Int>,
+    options: PrintOptions,
+    paper: PaperSize,
+    suffix: String,
+): PrintJob? {
+    val activity = context.findActivity() ?: return null
+    val pm = activity.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return null
     val jobName = target.title.removeSuffix(".pdf").removeSuffix(".PDF") + suffix
     val attrs = PrintAttributes.Builder()
         .setMediaSize(paper.media)
@@ -154,9 +245,8 @@ private fun launchPrint(
         .build()
     return try {
         pm.print(jobName, PdfPrintAdapter(activity, target.uri, jobName, pages, options), attrs)
-        true
     } catch (e: Exception) {
-        false
+        null
     }
 }
 
@@ -185,7 +275,9 @@ fun PrintDialog(target: PrintTarget, onDismiss: () -> Unit) {
     var scope by remember { mutableStateOf(PageScope.ALL) }
     var rangeText by remember { mutableStateOf("") }
     var subset by remember { mutableStateOf(PageSubset.ALL) }
-    var manualDuplex by remember { mutableStateOf(false) }
+    var mode by remember { mutableStateOf(PrintMode.ONE_SIDED) }
+    val manualDuplex = mode == PrintMode.MANUAL_DUPLEX
+    val rongonMode = mode == PrintMode.RONGON_ODD || mode == PrintMode.RONGON_EVEN || mode == PrintMode.RONGON_DUPLEX
     var reverseBack by remember { mutableStateOf(true) }
     var reverseFront by remember { mutableStateOf(false) }
     var blankForOdd by remember { mutableStateOf(true) }
@@ -199,13 +291,56 @@ fun PrintDialog(target: PrintTarget, onDismiss: () -> Unit) {
     var stage by remember { mutableIntStateOf(0) }
     var plan by remember { mutableStateOf<DuplexPlan?>(null) }
 
+    // ---- Rongon's Style Duplex: stage 10 = even pages sent, waiting for the printer ----
+    var rPlan by remember { mutableStateOf<RongonDuplex?>(null) }
+    var rJob by remember { mutableStateOf<PrintJob?>(null) }
+    var evenDone by remember { mutableStateOf(false) }
+    var jobStatus by remember { mutableStateOf("Waiting for you to confirm in the print screen…") }
+    val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    LaunchedEffect(rJob) {
+        val job = rJob ?: return@LaunchedEffect
+        evenDone = false
+        while (isActive) {
+            delay(1000)
+            val state = try {
+                when {
+                    job.isCompleted -> "done"
+                    job.isFailed -> "failed"
+                    job.isCancelled -> "cancelled"
+                    job.isBlocked -> "blocked"
+                    job.isStarted -> "printing"
+                    job.isQueued -> "queued"
+                    else -> "waiting"
+                }
+            } catch (_: Exception) { "waiting" }
+            when (state) {
+                "done" -> {
+                    evenDone = true
+                    jobStatus = "Even pages are printed."
+                    ringBellAndNotify(
+                        context,
+                        "Even pages are printed",
+                        "Put the pages back into the printer, then tap \"Print odd pages\".",
+                    )
+                    break
+                }
+                "failed" -> { jobStatus = "The printer reported a problem. Check the printer, then tap \"Print even pages again\"."; break }
+                "cancelled" -> { jobStatus = "The even pages print job was cancelled. Tap \"Print even pages again\" to retry."; break }
+                "blocked" -> jobStatus = "The printer is waiting (check paper or ink)…"
+                "printing" -> jobStatus = "Printing even pages…"
+                "queued" -> jobStatus = "Sending even pages to the printer…"
+            }
+        }
+    }
+
     val selected: List<Int>? = if (pageCount <= 0) null else {
         val base = when (scope) {
             PageScope.ALL -> (0 until pageCount).toList()
             PageScope.CURRENT -> listOf((target.currentPage ?: 0).coerceIn(0, pageCount - 1))
             PageScope.CUSTOM -> parsePageRange(rangeText, pageCount)
         }
-        base?.filter {
+        if (rongonMode) base else base?.filter {
             when (subset) {
                 PageSubset.ALL -> true
                 PageSubset.ODD -> it % 2 == 0   // page 1, 3, 5... (0-based index is even)
@@ -257,6 +392,12 @@ fun PrintDialog(target: PrintTarget, onDismiss: () -> Unit) {
                                             when {
                                                 selected == null -> "Enter valid page numbers"
                                                 count == 0 -> "No pages match your choice"
+                                                mode == PrintMode.RONGON_ODD -> "${rongonOdd(selected).size} odd pages  •  page 1 comes out first"
+                                                mode == PrintMode.RONGON_EVEN -> "${rongonEven(selected).size} even pages  •  page 2 comes out first"
+                                                mode == PrintMode.RONGON_DUPLEX -> rongonDuplex(selected).let { r ->
+                                                    "${r.odd.size} sheets  •  step 1: ${selected.size / 2} even pages" +
+                                                        (if (selected.size % 2 == 1) " + 1 blank" else "") + ", step 2: ${r.odd.size} odd pages"
+                                                }
                                                 previewPlan != null -> "${previewPlan.front.size} sheets of paper  •  front ${previewPlan.front.size} pages, back ${previewPlan.back.size} pages"
                                                 else -> "$count pages  •  $count sheets of paper"
                                             },
@@ -271,6 +412,25 @@ fun PrintDialog(target: PrintTarget, onDismiss: () -> Unit) {
                                                 val pages = selected.orEmpty()
                                                 if (pages.isEmpty()) {
                                                     toast(context, "Choose at least one page")
+                                                } else if (mode == PrintMode.RONGON_ODD || mode == PrintMode.RONGON_EVEN) {
+                                                    val list = if (mode == PrintMode.RONGON_ODD) rongonOdd(pages) else rongonEven(pages)
+                                                    val label = if (mode == PrintMode.RONGON_ODD) " - odd pages" else " - even pages"
+                                                    if (list.isEmpty()) toast(context, "There are no such pages in your selection")
+                                                    else if (launchPrint(context, target, list, options, paper, label)) onDismiss()
+                                                    else toast(context, "Printing is not available on this phone")
+                                                } else if (mode == PrintMode.RONGON_DUPLEX) {
+                                                    if (pages.size < 2) {
+                                                        toast(context, "Choose at least 2 pages for duplex")
+                                                    } else {
+                                                        val r = rongonDuplex(pages)
+                                                        rPlan = r
+                                                        val job = launchPrintJob(context, target, r.even, options, paper, " - step 1 even pages")
+                                                        if (job != null) {
+                                                            jobStatus = "Waiting for you to confirm in the print screen…"
+                                                            rJob = job
+                                                            stage = 10
+                                                        } else toast(context, "Printing is not available on this phone")
+                                                    }
                                                 } else if (!manualDuplex) {
                                                     if (launchPrint(context, target, pages, options, paper, "")) onDismiss()
                                                     else toast(context, "Printing is not available on this phone")
@@ -284,7 +444,15 @@ fun PrintDialog(target: PrintTarget, onDismiss: () -> Unit) {
                                         ) {
                                             Icon(Icons.Outlined.Print, contentDescription = null)
                                             Spacer(Modifier.width(8.dp))
-                                            Text(if (manualDuplex) "Print front side" else "Continue to printer")
+                                            Text(
+                                                when (mode) {
+                                                    PrintMode.MANUAL_DUPLEX -> "Print front side"
+                                                    PrintMode.RONGON_ODD -> "Print odd pages"
+                                                    PrintMode.RONGON_EVEN -> "Print even pages"
+                                                    PrintMode.RONGON_DUPLEX -> "Step 1: print even pages"
+                                                    else -> "Continue to printer"
+                                                }
+                                            )
                                         }
                                     }
                                     1 -> {
@@ -304,6 +472,32 @@ fun PrintDialog(target: PrintTarget, onDismiss: () -> Unit) {
                                             modifier = Modifier.fillMaxWidth(),
                                             onClick = { if (p != null) launchPrint(context, target, p.front, options, paper, " - front side") },
                                         ) { Text("Print front side again") }
+                                    }
+                                    10 -> {
+                                        val r = rPlan
+                                        Button(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            onClick = {
+                                                if (r != null && launchPrint(context, target, r.odd, options, paper, " - step 2 odd pages")) stage = 2
+                                            },
+                                        ) {
+                                            Icon(Icons.Outlined.Print, contentDescription = null)
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Step 2: print odd pages (${r?.odd?.size ?: 0})")
+                                        }
+                                        Spacer(Modifier.height(8.dp))
+                                        OutlinedButton(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            onClick = {
+                                                if (r != null) {
+                                                    val job = launchPrintJob(context, target, r.even, options, paper, " - step 1 even pages")
+                                                    if (job != null) {
+                                                        jobStatus = "Waiting for you to confirm in the print screen…"
+                                                        rJob = job
+                                                    }
+                                                }
+                                            },
+                                        ) { Text("Print even pages again") }
                                     }
                                     else -> {
                                         Button(modifier = Modifier.fillMaxWidth(), onClick = onDismiss) { Text("Done") }
@@ -329,6 +523,7 @@ fun PrintDialog(target: PrintTarget, onDismiss: () -> Unit) {
                             CircularProgressIndicator()
                         }
                         stage == 1 -> SideTwoInstructions(plan)
+                        stage == 10 -> RongonStepTwoCard(evenDone, jobStatus, rPlan)
                         stage == 2 -> OptionCard("All done", Icons.Outlined.CheckCircle) {
                             Text("Both sides have been sent to the printer. Check that the back pages match the front pages.")
                             Spacer(Modifier.height(8.dp))
@@ -365,23 +560,40 @@ fun PrintDialog(target: PrintTarget, onDismiss: () -> Unit) {
                                             .padding(top = 4.dp),
                                     )
                                 }
-                                Spacer(Modifier.height(8.dp))
-                                Text("Include", style = MaterialTheme.typography.labelLarge)
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    PageSubset.entries.forEach { s ->
-                                        FilterChip(selected = subset == s, onClick = { subset = s }, label = { Text(s.label) })
+                                if (!rongonMode) {
+                                    Spacer(Modifier.height(8.dp))
+                                    Text("Include", style = MaterialTheme.typography.labelLarge)
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PageSubset.entries.forEach { s ->
+                                            FilterChip(selected = subset == s, onClick = { subset = s }, label = { Text(s.label) })
+                                        }
                                     }
                                 }
                             }
 
                             // ---------------- Sides ----------------
                             OptionCard("Sides", Icons.Outlined.Flip) {
-                                ChoiceRow("One-sided", "Each page on its own sheet", !manualDuplex) { manualDuplex = false }
+                                ChoiceRow("One-sided", "Each page on its own sheet", mode == PrintMode.ONE_SIDED) { mode = PrintMode.ONE_SIDED }
                                 ChoiceRow(
                                     "Two-sided (manual)",
                                     "For printers without duplex. The app prints the front sides first, then you put the paper back and it prints the back sides.",
                                     manualDuplex,
-                                ) { manualDuplex = true }
+                                ) { mode = PrintMode.MANUAL_DUPLEX }
+                                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                                Text("Rongon's Style", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                                ChoiceRow("Rongon's Style Odd", "Odd pages only. Page 1 comes out first.", mode == PrintMode.RONGON_ODD) { mode = PrintMode.RONGON_ODD }
+                                ChoiceRow("Rongon's Style Even", "Even pages only. Page 2 comes out first.", mode == PrintMode.RONGON_EVEN) { mode = PrintMode.RONGON_EVEN }
+                                ChoiceRow(
+                                    "Rongon's Style Duplex",
+                                    "Step 1: even pages, last even page comes out first (blank first if the page count is odd). " +
+                                        "A bell rings when done. Step 2: odd pages, last odd page comes out first.",
+                                    mode == PrintMode.RONGON_DUPLEX,
+                                ) {
+                                    mode = PrintMode.RONGON_DUPLEX
+                                    if (Build.VERSION.SDK_INT >= 33 &&
+                                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                                    ) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
                                 if (manualDuplex) {
                                     HorizontalDivider(Modifier.padding(vertical = 8.dp))
                                     SwitchRow("Reverse order for back side", "Recommended for most printers", reverseBack) { reverseBack = it }
@@ -420,6 +632,36 @@ fun PrintDialog(target: PrintTarget, onDismiss: () -> Unit) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RongonStepTwoCard(evenDone: Boolean, status: String, plan: RongonDuplex?) {
+    OptionCard(if (evenDone) "Step 1 finished 🔔" else "Step 1: printing even pages", Icons.Outlined.Flip) {
+        if (!evenDone) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(12.dp))
+                Text(status, fontWeight = FontWeight.Medium)
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "You will hear a bell and get a notification when the even pages are done. " +
+                    "You can leave this screen open or switch to another app.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        } else {
+            Text("Even pages are printed.", fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "Wait until the paper stops coming out. Then put the printed pages back into the printer your way, " +
+                    "and tap \"Step 2: print odd pages\".",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        val odd = plan?.odd?.size ?: 0
+        InfoNote("Step 2 prints $odd odd pages. The last odd page comes out first.")
     }
 }
 
